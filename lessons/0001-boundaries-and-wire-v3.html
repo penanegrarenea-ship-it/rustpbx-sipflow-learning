@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 1 课：模块边界、SipFlowItem 与 v3 线协议</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="course">rustpbx-sipflow 学习 · 第 1 课 · 0.5.2-rc / d29013b · <a href="../reference/cheatsheet.html">速查</a></header>
+
+<h1>第 1 课：模块边界、<code>SipFlowItem</code> 与 v3 线协议</h1>
+<p class="lede">目标：能说出这个 crate 不是什么，能指认 <code>SipFlowItem</code>，并能对照源码说明现行线协议是单包 <code>0x5346</code>、批次 <code>0x5347</code>、版本 3。</p>
+<p class="disclaimer">本页是非官方静态学习课文，不是官方文档，也不运行任何后端。例子全部是上游单元测试里的虚构样本，不是真实通话。</p>
+
+<h2>1. 它是什么，不是什么</h2>
+<p><code>rustpbx-sipflow</code> 记录已经交过来的 SIP/RTP 项：本地 SQLite 存储与查询、远程 UDP+HTTP 客户端、线协议编解码，以及从已存 RTP 做导出与诊断。公开模块在 <a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/lib.rs#L1-L19"><code>src/lib.rs</code> 第 1–19 行</a>。</p>
+<ul>
+<li><strong>不依赖 <code>rsipstack</code>。</strong>Call-ID 和 SDP 只用 <code>sdp_utils</code> 做字符串拆解，不管事务、对话或认证。</li>
+<li><strong>不是 pcap / eBPF / 网卡镜像。</strong>没有从网卡偷 SIP 的实现。流量进来的前提是 rustpbx 检查器，或有人主动把线协议包发到 sipflow 端口。</li>
+<li><strong>现行后端只有 Local 与 Remote。</strong><code>create_backend</code> 只分支这两项（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/backend/mod.rs#L147"><code>backend/mod.rs</code> 第 147 行起</a>）。FlowDB 已退役：配置里若仍写 <code>"engine": "flowdb"</code>，会被当成 Local/SQLite 兼容读取，并不是第三种引擎。</li>
+</ul>
+<p class="source">配置枚举见 <a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/config.rs#L269"><code>SipFlowConfig</code> 第 269 行</a>。文档 <code>docs/config/08-sipflow.md</code> 仍可能提到 FlowDB 或 v1 布局，那是过时对照，不要当现行规范。</p>
+
+<h2>2. 核心数据结构：<code>SipFlowItem</code> / <code>SipFlowMsgType</code></h2>
+<p>库在存储与导出时用的条目类型，定义在 <a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/lib.rs#L21-L41"><code>lib.rs</code> 第 21–41 行</a>：</p>
+<pre><code>pub enum SipFlowMsgType {
+    Sip,
+    Rtp,
+}
+
+pub struct SipFlowItem {
+    pub timestamp: u64,
+    pub seq: u64,                 // serde 默认 0
+    pub leg: Option&lt;i32&gt;,
+    pub msg_type: SipFlowMsgType, // 默认 Sip
+    pub src_addr: String,
+    pub dst_addr: String,
+    pub payload: Bytes,
+}</code></pre>
+<p>为什么要分开记：<code>payload</code> 对 SIP 是完整报文文本，对 RTP 是媒体载荷。公开课文里不要放真实 payload。</p>
+<p>线协议里还有一个不同的类型：<code>protocol::MsgType</code>（<code>Sip = 0</code>、<code>Rtp = 1</code>，<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/protocol.rs#L22-L26">第 22–26 行</a>）。crate 根再导出的是 <code>MsgType</code>、<code>Packet</code>、<code>parse_packet</code>，不是 <code>SipFlowMsgType</code>。</p>
+
+<h2>3. v3 线协议：单包 <code>0x5346</code>，批次 <code>0x5347</code></h2>
+<p>常量在 <a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/protocol.rs#L4-L20"><code>protocol.rs</code> 第 4–20 行</a>：</p>
+<pre><code>pub const PACKET_VERSION: u8 = 3;
+pub const PACKET_MAGIC: u16 = 0x5346; // 单包，ASCII "SF"
+pub const BATCH_MAGIC: u16 = 0x5347;  // 批次，ASCII "SG"
+pub const BATCH_VERSION: u8 = 1;</code></pre>
+<p><code>parse_packet</code>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/protocol.rs#L43">第 43 行</a>）只认单包魔数 <code>0x5346</code>。版本只接受 2 或 3；版本 3 会多读 4 字节 <code>client_id</code>，版本 2 则把 <code>client_id</code> 视为 0。编码函数始终写出版本 3 并带上 <code>client_id</code>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/protocol.rs#L135-L160">第 135–160 行</a>）。字段是大端。</p>
+<p>收到 UDP 数据报时，用 <code>parse_datagram</code>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/protocol.rs#L236-L245">第 236–245 行</a>）看魔数分流：<code>0x5346</code> 走 <code>parse_packet</code>，<code>0x5347</code> 走批次。批次头是 <code>magic(u16) + version(u8) + count(u16)</code>，后面每帧是 <code>frame_len(u32) + 一帧完整单包</code>。</p>
+
+<h2>4. <code>sdp_utils</code> 是轻量解析，不是 SIP 栈</h2>
+<p>三个函数都在 <a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/sdp_utils.rs"><code>sdp_utils.rs</code></a>：</p>
+<ul>
+<li><code>extract_call_id</code>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/sdp_utils.rs#L27">第 27 行</a>）：行前缀是 <code>Call-ID:</code> 或 <code>i:</code>，再按第一个 <code>:</code> 取后面并 trim。</li>
+<li><code>extract_sdp</code>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/sdp_utils.rs#L37">第 37 行</a>）：按 <code>\r\n\r\n</code> 切开，体里同时有 <code>v=0</code> 和 <code>m=audio</code> 才返回。</li>
+<li><code>extract_rtp_addr</code>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/sdp_utils.rs#L2">第 2 行</a>）：从 <code>c=IN IP4/IP6</code> 和 <code>m=audio</code> 拼 <code>ip:port</code>；端口为 <code>0</code> 则拒绝。</li>
+</ul>
+<p>上游测试用的虚构样本（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/sdp_utils.rs#L85-L88">第 85–88 行</a>）是：</p>
+<pre><code>INVITE sip:bob@example.com SIP/2.0\r\nCall-ID: abc123\r\n\r\n</code></pre>
+<p><code>extract_call_id</code> 的期望值是 <code>Some("abc123")</code>。这不是真实号码或生产报文。</p>
+
+<h2>5. 安全实操（Windows 11 PowerShell）</h2>
+<p>只跑下面两组库测试。它们是纯内存编解码与字符串解析，不写库、不起服务器、不外发 UDP。先在你<strong>自己已有的</strong> <code>restsend/rustpbx</code> 检出里钉到本课提交。</p>
+<p class="warn">这些命令<strong>尚未在 Windows 11 上验证</strong>。不要把别处的 Linux 测试结果写成已经在 Windows 11 通过。本课也不代替你完成本机核对。</p>
+<span class="label">Windows 11 PowerShell</span>
+<pre><code>rustc --version
+cargo --version
+
+git fetch origin
+git checkout d29013bf1b4020bdf320bd90aa00157b80ebbcbe
+
+cargo test -p rustpbx-sipflow --lib protocol::
+cargo test -p rustpbx-sipflow --lib sdp_utils::</code></pre>
+<div class="warn">
+<p>不要在本课运行：</p>
+<pre><code>cargo run --release --bin sipflow
+cargo run --release -p rustpbx-sipflow --example sipflow_loadgen</code></pre>
+<p>前者会打开采集与查询服务，后者会向目标发送大量伪造 SIP/RTP UDP。</p>
+</div>
+
+<h2>6. 回忆题</h2>
+<div class="quiz" data-answer="0">
+<p class="q">现行单包线协议的魔数和版本是什么？</p>
+<button type="button">魔数是 0x5346（SF），现行版本是 3，解析还接受 2</button>
+<button type="button">魔数是 0x5347（SG），现行版本是 3，解析还接受 2</button>
+<button type="button">魔数是 0x5346（SF），现行版本是 1，解析还接受 2</button>
+<button type="button">魔数是 0x5346（SF），现行版本是 3，解析只接受 3</button>
+<p class="fb" aria-live="polite"></p>
+</div>
+<script>
+(function () {
+  var quiz = document.querySelector(".quiz");
+  var buttons = quiz.querySelectorAll("button");
+  var fb = quiz.querySelector(".fb");
+  var answer = Number(quiz.getAttribute("data-answer"));
+  var notes = [
+    "对。单包魔数是 0x5346，PACKET_VERSION 为 3；parse_packet 还接受版本 2（此时 client_id 记为 0）。",
+    "0x5347 是批次魔数（SG），不是单包。单包才是 0x5346。",
+    "编码与现行常量都是版本 3。文档里的 v1 布局已经过时，不要再当现行规范。",
+    "解析并不是只接受 3：版本 2 仍可解析，只是不读 client_id 字段。"
+  ];
+  buttons.forEach(function (btn, i) {
+    btn.addEventListener("click", function () {
+      buttons.forEach(function (b) { b.classList.remove("right", "wrong"); });
+      btn.classList.add(i === answer ? "right" : "wrong");
+      if (i === answer) buttons[answer].classList.add("right");
+      else buttons[answer].classList.add("right");
+      fb.textContent = notes[i];
+    });
+  });
+})();
+</script>
+
+<h2>7. 小练习</h2>
+<div class="task">
+<p>打开钉死提交的 <a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/sdp_utils.rs#L85-L88"><code>test_extract_call_id</code></a>（或在上一节的两条 <code>cargo test</code> 跑完后对照测试）。用一句话写下：</p>
+<ol>
+<li>那条虚构 INVITE 上，<code>extract_call_id</code> 的返回值是什么？</li>
+<li>如果把 <code>Call-ID:</code> 改成紧凑形式 <code>i:</code>，按第 27–32 行的实现，还会不会取到同一个值？</li>
+</ol>
+<p>做完可以问我核对。有跟进问题也直接问。</p>
+</div>
+
+<nav class="next">
+<a href="../index.html">课程首页</a>
+<a href="../reference/cheatsheet.html">速查表</a>
+</nav>
+<footer>
+主阅读：<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/protocol.rs">protocol.rs @ d29013b</a>
+· 本课不启服务、不发 UDP · Windows 11 测试未验证
+</footer>
+</body>
+</html>
