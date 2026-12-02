@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 2 课：Local 后端与 sipflow.db + data.raw 写入与查询</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="course">rustpbx-sipflow 学习 · 第 2 课 · 0.5.2-rc / d29013b · <a href="../reference/cheatsheet.html">速查</a></header>
+
+<h1>第 2 课：Local 后端与 <code>sipflow.db</code> + <code>data.raw</code> 写入与查询</h1>
+<p class="lede">目标：能顺着 <code>LocalBackend</code> 指出一条记录如何进分片通道、如何落到双文件存储，并能对照源码说出真实的刷盘/背压默认值，以及 Windows 11 上没有 <code>flock</code>。</p>
+<p class="disclaimer">本页是非官方静态学习课文，不是官方文档，也不运行任何后端。例子只用来自上游单元测试的虚构标识（如 <code>call-abc</code>），不要放入真实信令、路径或数据库。</p>
+
+<h2>1. 写入路径：分片 worker 通道，默认丢弃而非阻塞</h2>
+<p><code>create_backend</code> 在 <code>SipFlowConfig::Local</code> 时构造 <a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/backend/local.rs#L114"><code>LocalBackend</code></a>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/backend/mod.rs#L147"><code>backend/mod.rs</code> 第 147 行</a>）。<code>kind()</code> 返回 <code>"local"</code>。</p>
+<p><code>shards &gt; 1</code> 时，每个分片各有一条 bounded <code>mpsc</code> 通道、一个 tokio worker（处理数据包并写 <code>data.raw</code>）、一个 <code>SipFlowFlusher</code> 专用线程（写 SQLite）。通道容量是 <code>flush_count.max(1024)</code>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/backend/local.rs#L27">第 27–28 行</a>）；默认 <code>flush_count=1000</code>，因此容量是 1024。</p>
+<p><code>record</code> / <code>record_packet</code> 先按 Call-ID 路由，再走 <code>send_command</code>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/backend/local.rs#L40">第 40–59 行</a>、<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/backend/local.rs#L351">第 351–376 行</a>）：</p>
+<ul>
+<li><strong>默认</strong>（<code>blocking_backpressure = false</code>）：<code>try_send</code>。通道满就丢弃该分片这一条，返回 <code>Ok(())</code>，并增加 <code>sipflow_record_backpressure_dropped_total</code>。这样单个过载分片不会堵住整条采集路径。</li>
+<li><strong>可选</strong>（<code>blocking_backpressure = true</code>）：改走 <code>send_command_blocking</code>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/backend/local.rs#L66">第 66–89 行</a>），最多阻塞 1 秒（每次 <code>park_timeout(100µs)</code>）；超时后同样丢弃并打同一指标。</li>
+</ul>
+<p>为什么默认丢：注释写明，调用方往往是唯一的 UDP 收取任务；若在满通道上阻塞，其他分片也会被饿死。</p>
+
+<h2>2. 分片与桶布局</h2>
+<p>路由在 <a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/shard.rs"><code>shard.rs</code></a>。<code>RouterState::route_index</code>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/shard.rs#L47">第 47–51 行</a>）：活动桶若是遗留单文件，一律进 worker 0；否则 <code>fnv1a(call_id) % shards</code>。<code>shards &lt;= 1</code> 也总是 0。<code>fnv1a</code> 是稳定的 64 位 FNV-1a（偏移 <code>0xcbf29ce484222325</code>，素数 <code>0x100000001b3</code>，<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/shard.rs#L81">第 81–87 行</a>），不依赖 Rust 的默认 hasher，重启后同一 Call-ID 仍进同一分片。</p>
+<p>桶目录由 <code>SipFlowSubdirs</code> 决定（默认 <code>Daily</code>，<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/config.rs#L59">config.rs 第 59–67 行</a>；格式在 <a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/shard.rs#L141">shard.rs 第 141–153 行</a>）：</p>
+<ul>
+<li><code>Daily</code>：<code>YYYYMMDD</code></li>
+<li><code>Hourly</code>：<code>YYYYMMDD/HH</code></li>
+<li><code>None</code>：直接写在 <code>root</code> 下</li>
+</ul>
+<p>分片目录名是 <code>shard-{i}</code>，例如 <code>shard-0</code>。<code>detect_bucket_layout</code>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/shard.rs#L119">第 119–140 行</a>）：有 <code>shard-*</code> 子目录，或目录缺失/为空 → <code>Multi</code>（新桶按分片写）；已有文件但没有 <code>shard-*</code> → <code>Single</code>（遗留布局，升级后仍单线程写到桶根，直到下一次轮转）。查询用 <code>bucket_query_dirs</code> 同时覆盖桶根和全部 <code>shard-*</code>。</p>
+
+<h2>3. 双文件存储：<code>sipflow.db</code> + <code>data.raw</code></h2>
+<p>每个写入目录里是一对文件：SQLite 元数据在 <code>sipflow.db</code>，载荷帧在 <code>data.raw</code>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/storage.rs#L501">storage.rs 第 501–502 行</a>）。worker 先 <code>process_packet_with</code> / <code>process_packet_with_addr</code>，再 <code>StorageManager::write_processed</code>。</p>
+<p><code>data.raw</code> 每帧 10 字节头 + 载荷（大端，<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/storage.rs#L361">第 361–367 行</a>）：</p>
+<pre><code>magic u16 = 0x5346 | orig_size u32 | comp_size u32 | payload（comp_size 字节）</code></pre>
+<p>这里的 <code>0x5346</code> 只是存储帧魔数，不要和 UDP 单包头混成“同一套解析函数”。写入先进入 64 KiB 内存缓冲，满了、轮转或刷盘时再批量落盘。</p>
+<p>压缩（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/storage.rs#L138">第 138–167 行</a>、<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/storage.rs#L192">第 192–197 行</a>）：</p>
+<ul>
+<li>默认 <code>compress=true</code>、<code>compress_level=6</code>；小于 96 字节不压（<code>COMPRESS_MIN_SIZE</code>）。</li>
+<li>现行实现用 <strong>gzip</strong>（<code>flate2::GzEncoder</code>），不是文档里的 zstd。读路径仍按魔数自动识别 gzip（<code>1F 8B</code>）和 zstd（<code>28 B5 2F FD</code>）。</li>
+<li>只有 SIP 会压缩；RTP 包小、收益低，直接跳过。</li>
+<li>已是 gzip/zstd 的载荷不再二次压缩。</li>
+</ul>
+<p>SQLite 表由 flusher 在打开库时创建（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/flusher.rs#L412">flusher.rs 第 412–467 行</a>）：</p>
+<pre><code>call_meta(id INTEGER PRIMARY KEY AUTOINCREMENT, callid TEXT UNIQUE NOT NULL)
+sip_msgs(id, call_id, src, dst, timestamp, offset, size)
+media_msgs(id, call_id, leg, src DEFAULT '', timestamp, offset, size)</code></pre>
+<p>索引是 <code>idx_callid</code>、<code>idx_sip_call</code>、<code>idx_media_call_timestamp (call_id, timestamp)</code>。单独的 <code>idx_media_call</code> 会被 <code>DROP INDEX IF EXISTS</code> 掉，因为前缀查询已被复合索引覆盖。查询时 <code>sip_msgs</code>/<code>media_msgs</code> 经 <code>call_id</code> JOIN <code>call_meta</code>，再用 <code>offset</code>/<code>size</code> 去 <code>data.raw</code> 取载荷。</p>
+
+<h2>4. 后台刷盘：以源码默认值为准</h2>
+<p>worker 每秒 <code>check_flush</code>（先把 raw 缓冲写完，再发 <code>FlushCommand::Flush</code>）。显式 <code>SipFlowBackend::flush</code> 则对每个分片发 <code>FlushSync</code>，最多等 30 秒。<code>SipFlowFlusher</code> 在专用 OS 线程里攒批：<code>flush_count &gt; 0</code> 且批大小达到阈值，或 <code>flush_interval</code> 非零且到期，就写入 SQLite（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/flusher.rs#L261">第 261–268 行</a>）。通道容量是 <code>flush_count.max(1000) * 2</code>。单次事务最多 <code>COMMIT_CHUNK_ROWS = 5000</code> 行；WAL 使用 <code>synchronous=NORMAL</code>，被动 checkpoint 至少间隔 10 秒，或 WAL 超过 64 MiB 立即做。</p>
+<p>现行默认在 <a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/config.rs#L13"><code>config.rs</code> 第 13–55、274–294 行</a>，并被 <code>local_config_accepts_retired_flowdb_options_as_sqlite_config</code>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/config.rs#L394">第 394 行</a>）钉死：</p>
+<table>
+<thead><tr><th>字段</th><th>源码默认</th><th><code>docs/config/08-sipflow.md</code>（过时）</th></tr></thead>
+<tbody>
+<tr><td><code>flush_count</code></td><td><code>1000</code></td><td>写成 <code>0</code>（立即写）</td></tr>
+<tr><td><code>flush_interval_secs</code></td><td><code>5</code></td><td>写成 <code>0</code>（无定时）</td></tr>
+<tr><td><code>id_cache_size</code></td><td><code>8192</code></td><td>一致</td></tr>
+<tr><td><code>compress</code> / <code>compress_level</code></td><td><code>true</code> / <code>6</code>，实现是 gzip</td><td>写成 zstd</td></tr>
+<tr><td><code>shards</code></td><td><code>4</code></td><td>配置表未给出现行默认</td></tr>
+<tr><td><code>blocking_backpressure</code></td><td><code>false</code></td><td>未记载</td></tr>
+<tr><td><code>subdirs</code></td><td><code>Daily</code></td><td>一致</td></tr>
+</tbody>
+</table>
+<p class="source">文档还把 FlowDB 写成可选/默认引擎，并保留 <code>idx_media_call</code>。那是过时对照。以 <code>crates/rustpbx-sipflow/src/...</code> 为准。</p>
+
+<h2>5. 查询入口与 <code>export_jsonl</code></h2>
+<p>对外入口是 <a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/backend/mod.rs#L18"><code>SipFlowBackend</code></a>：<code>query_flow</code>、<code>query_media_stats</code>、<code>query_media_quality</code>、<code>query_media</code>、<code>query_media_stream</code>、<code>generate_wav_file</code>，以及 <code>flush</code>。<code>LocalBackend</code> 的查询会另建一个只读 <code>StorageManager</code>（<code>shard_index=0</code>、<code>shard_count=1</code>、无 flusher），再按时间窗扫描桶，并用 <code>bucket_query_dirs</code> 覆盖遗留根目录和全部分片。</p>
+<p><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/lib.rs#L97"><code>SipFlowQuery::export_jsonl</code></a>（第 101–118 行）是纯函数：把已经查到的 <code>SipFlowItem</code> 打成每行一个 JSON，<code>payload</code> 用 <code>String::from_utf8_lossy</code> 整段写出。公开课文不要导出真实流量；那会带出完整 SIP 文本。</p>
+
+<h2>6. Unix <code>flock</code> 与 Windows 11</h2>
+<p>打开 <code>data.raw</code> 时，源码用建议性排他锁，而且写在 <code>#[cfg(unix)]</code> 里（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/storage.rs#L525"><code>storage.rs</code> 第 525–536 行</a>）：</p>
+<pre><code>#[cfg(unix)]
+{
+    let fd = file.as_raw_fd();
+    let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+    // 失败只打错误日志，并不中止写入
+}</code></pre>
+<p>Windows 11 不会编译这段，也<strong>没有等价的文件锁</strong>。多进程同时写同一个 <code>data.raw</code> 时，Unix 靠这把建议锁降低损坏风险；Windows 上没有对应保护。回归测试 <code>rotate_same_bucket_reuses_raw_fd</code>（<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/storage.rs#L1331">第 1331–1350 行</a>）同样是 <code>#[cfg(unix)]</code>，在 Windows 上会被跳过，这是预期，不是测试失败。</p>
+<p class="warn">本节所有命令与结论都<strong>尚未在 Windows 11 上验证</strong>。不要把别处的 Linux 结果写成已经在 Windows 11 通过。</p>
+
+<h2>7. 安全实操（Windows 11 PowerShell）</h2>
+<p>只跑下面三组已在源码中核对过的库测试：<code>shard::</code>、<code>storage::</code>、<code>backend::local::</code>。它们会在 <code>tempfile</code> 临时目录里写测试用库，不起 <code>sipflow</code> 服务，也不外发 UDP。先在你<strong>自己已有的</strong> <code>restsend/rustpbx</code> 检出里钉到本课提交。</p>
+<p class="warn">这些命令<strong>尚未在 Windows 11 上验证</strong>。<code>storage::rotate_same_bucket_reuses_raw_fd</code> 在 Windows 上会跳过。</p>
+<span class="label">Windows 11 PowerShell</span>
+<pre><code>rustc --version
+cargo --version
+
+git fetch origin
+git checkout d29013bf1b4020bdf320bd90aa00157b80ebbcbe
+
+cargo test -p rustpbx-sipflow --lib shard::
+cargo test -p rustpbx-sipflow --lib storage::
+cargo test -p rustpbx-sipflow --lib backend::local::</code></pre>
+<div class="warn">
+<p>不要在本课运行：</p>
+<pre><code>cargo run --release --bin sipflow
+cargo run --release -p rustpbx-sipflow --example sipflow_loadgen</code></pre>
+<p>前者会打开采集与查询服务，后者会向目标发送大量伪造 SIP/RTP UDP。也不要打开真实的 <code>sipflow.db</code>、<code>data.raw</code> 或 JSONL 导出。</p>
+</div>
+
+<h2>8. 回忆题</h2>
+<div class="quiz" data-answer="0">
+<p class="q">分片工作通道写满时，Local 默认会怎么做？</p>
+<button type="button">默认立即丢弃该分片记录，并增加 sipflow_record_backpressure_dropped_total</button>
+<button type="button">默认最多阻塞一秒再丢，并增加 sipflow_record_backpressure_dropped_total</button>
+<button type="button">默认一直阻塞调用方等待排空，并增加 sipflow_record_backpressure_blocked_total</button>
+<button type="button">默认改送到下一空闲分片，并增加 sipflow_record_backpressure_rerouted_total</button>
+<p class="fb" aria-live="polite"></p>
+</div>
+<script>
+(function () {
+  var quiz = document.querySelector(".quiz");
+  var buttons = quiz.querySelectorAll("button");
+  var fb = quiz.querySelector(".fb");
+  var answer = Number(quiz.getAttribute("data-answer"));
+  var notes = [
+    "对。默认 blocking_backpressure 为 false：try_send 失败就丢弃并打 sipflow_record_backpressure_dropped_total，避免一个分片堵住整条采集路径。",
+    "最多阻塞 1 秒再丢，是打开 blocking_backpressure 之后的行为，不是默认。",
+    "默认不会一直阻塞调用方。注释说明阻塞唯一的 UDP 收取任务会饿死其他分片。",
+    "过载时不会改送到别的分片。路由由 Call-ID 的 FNV-1a 决定，同一通话要固定落在同一分片。"
+  ];
+  buttons.forEach(function (btn, i) {
+    btn.addEventListener("click", function () {
+      buttons.forEach(function (b) { b.classList.remove("right", "wrong"); });
+      btn.classList.add(i === answer ? "right" : "wrong");
+      if (i === answer) buttons[answer].classList.add("right");
+      else buttons[answer].classList.add("right");
+      fb.textContent = notes[i];
+    });
+  });
+})();
+</script>
+
+<h2>9. 小练习</h2>
+<div class="task">
+<p>打开钉死提交的两处对照，用一句话写下答案（不要贴真实库文件或导出）：</p>
+<ol>
+<li><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/config.rs#L13-L55"><code>default_sipflow_flush_count</code> / <code>default_sipflow_flush_interval</code></a> 的返回值，和 <a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/docs/config/08-sipflow.md">docs/config/08-sipflow.md</a> 配置表里写的默认值，差在哪里？</li>
+<li><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/storage.rs#L1331"><code>rotate_same_bucket_reuses_raw_fd</code></a> 在 Windows 11 上会不会跑？依据是哪一行的 <code>#[cfg(...)]</code>？</li>
+</ol>
+<p>做完可以问我核对。有跟进问题也直接问。</p>
+</div>
+
+<nav class="next">
+<a href="../index.html">课程首页</a>
+<a href="0001-boundaries-and-wire-v3.html">第 1 课</a>
+<a href="../reference/cheatsheet.html">速查表</a>
+</nav>
+<footer>
+主阅读：<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/backend/local.rs">backend/local.rs</a>、<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/storage.rs">storage.rs</a>、<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/flusher.rs">flusher.rs</a>、<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/shard.rs">shard.rs</a> @ d29013b
+· 本课不启服务、不发 UDP · Windows 11 测试未验证
+</footer>
+</body>
+</html>
