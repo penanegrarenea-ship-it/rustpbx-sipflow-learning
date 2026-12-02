@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>速查：边界、v3 包头与安全命令</title>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+<header class="course">rustpbx-sipflow 学习 · 速查 · 0.5.2-rc / d29013b · <a href="../index.html">首页</a></header>
+
+<h1>边界、v3 包头与安全命令</h1>
+<p class="lede">会反复打开的对照表。钉死提交 <code>d29013bf1b4020bdf320bd90aa00157b80ebbcbe</code>。这是非官方静态学习页，不是官方文档，也不运行后端。</p>
+
+<h2>边界</h2>
+<table>
+<thead><tr><th>属于 rustpbx-sipflow</th><th>不属于</th></tr></thead>
+<tbody>
+<tr>
+<td>记录已提交的 SIP/RTP 项；Local / Remote 后端；v3 线协议；从已存 RTP 导出与诊断</td>
+<td>SIP 事务/对话/认证（<code>rsipstack</code>）；呼叫控制；实时媒体 / WebRTC；pcap / eBPF / 网卡镜像</td>
+</tr>
+<tr>
+<td>现行配置枚举只有 <code>SipFlowConfig::Local</code> 与 <code>Remote</code></td>
+<td>FlowDB 已退役，只作为旧配置字段兼容进 Local/SQLite，不是第三种后端</td>
+</tr>
+</tbody>
+</table>
+
+<h2>v3 包头（大端）</h2>
+<table>
+<thead><tr><th>项</th><th>值</th><th>位置</th></tr></thead>
+<tbody>
+<tr><td>单包魔数</td><td><code>PACKET_MAGIC = 0x5346</code>（“SF”）</td><td><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/protocol.rs#L7">protocol.rs:7</a></td></tr>
+<tr><td>现行版本</td><td><code>PACKET_VERSION = 3</code>；<code>parse_packet</code> 接受 2 或 3；编码始终写 3</td><td><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/protocol.rs#L4">:4</a>、<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/protocol.rs#L53-L77">:53–77</a>、<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/protocol.rs#L136">:136</a></td></tr>
+<tr><td>批次魔数</td><td><code>BATCH_MAGIC = 0x5347</code>（“SG”），<code>BATCH_VERSION = 1</code></td><td><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/protocol.rs#L15-L16">:15–16</a></td></tr>
+<tr><td>单包顺序</td><td>magic、version、msg_type、ip_family、src、dst、timestamp、（v3）client_id、metadata、payload</td><td><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/protocol.rs#L43">parse_packet :43</a></td></tr>
+<tr><td>批次顺序</td><td>magic、version、count，然后重复 <code>frame_len(u32) + 单包帧</code></td><td><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/protocol.rs#L183-L194">:183–194</a></td></tr>
+<tr><td>分流</td><td><code>parse_datagram</code> 按魔数选择单包或批次</td><td><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/protocol.rs#L236">:236</a></td></tr>
+</tbody>
+</table>
+
+<h2>关键文件与符号</h2>
+<table>
+<thead><tr><th>符号</th><th>钉死链接</th></tr></thead>
+<tbody>
+<tr><td><code>SipFlowMsgType</code> / <code>SipFlowItem</code></td><td><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/lib.rs#L22">lib.rs:22</a>、<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/lib.rs#L28">:28</a></td></tr>
+<tr><td>crate 再导出 <code>MsgType</code>、<code>Packet</code>、<code>parse_packet</code></td><td><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/lib.rs#L18">lib.rs:18</a></td></tr>
+<tr><td><code>extract_rtp_addr</code> / <code>extract_call_id</code> / <code>extract_sdp</code></td><td><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/sdp_utils.rs#L2">sdp_utils.rs:2</a>、<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/sdp_utils.rs#L27">:27</a>、<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/sdp_utils.rs#L37">:37</a></td></tr>
+<tr><td><code>SipFlowBackend</code> / <code>create_backend</code></td><td><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/backend/mod.rs#L18">backend/mod.rs:18</a>、<a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/src/backend/mod.rs#L147">:147</a></td></tr>
+<tr><td>crate 版本 <code>0.5.2-rc</code></td><td><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/crates/rustpbx-sipflow/Cargo.toml">Cargo.toml</a></td></tr>
+</tbody>
+</table>
+
+<h2>过时文档陷阱</h2>
+<p><a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/docs/config/08-sipflow.md"><code>docs/config/08-sipflow.md</code></a> 与 <a href="https://github.com/restsend/rustpbx/blob/d29013bf1b4020bdf320bd90aa00157b80ebbcbe/docs/config/08-sipflow_zh.md"><code>08-sipflow_zh.md</code></a> 相对该 SHA 源码已过时，至少包括：FlowDB /「默认引擎」、线协议 v1 字段布局、路径写成 <code>sipflow/mod.rs</code>、部分 flush 默认值。以 <code>crates/rustpbx-sipflow/src/...</code> 为准。</p>
+
+<h2>安全命令（Windows 11 PowerShell）</h2>
+<p class="warn">下列命令尚未在 Windows 11 上验证。Linux 上通过不能写成 Windows 11 已通过。不要启动 <code>sipflow</code>，不要运行 <code>sipflow_loadgen</code>。</p>
+<pre><code>git checkout d29013bf1b4020bdf320bd90aa00157b80ebbcbe
+cargo test -p rustpbx-sipflow --lib protocol::
+cargo test -p rustpbx-sipflow --lib sdp_utils::</code></pre>
+
+<nav class="next">
+<a href="../index.html">课程首页</a>
+<a href="../lessons/0001-boundaries-and-wire-v3.html">第 1 课</a>
+</nav>
+<footer>钉死提交 d29013b · 2026-12-02（Asia/Tokyo）</footer>
+</body>
+</html>
