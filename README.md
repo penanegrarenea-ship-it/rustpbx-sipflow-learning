@@ -23,7 +23,8 @@
 ├── assets/
 │   └── style.css
 ├── lessons/
-│   └── 0001-boundaries-and-wire-v3.html
+│   ├── 0001-boundaries-and-wire-v3.html
+│   └── 0002-local-backend-and-sqlite-storage.html
 └── reference/
     └── cheatsheet.html
 ```
@@ -33,7 +34,8 @@
 | `index.html` | 简体中文课程首页 |
 | `assets/style.css` | 样式表 |
 | `lessons/0001-boundaries-and-wire-v3.html` | 第 1 课：模块边界、`SipFlowItem` 与 v3 线协议。只跑 `cargo test -p rustpbx-sipflow --lib protocol::` 与 `cargo test -p rustpbx-sipflow --lib sdp_utils::`，不启服务、不发 UDP |
-| `reference/cheatsheet.html` | 边界、v3 包头与安全命令速查 |
+| `lessons/0002-local-backend-and-sqlite-storage.html` | 第 2 课：Local 后端与 `sipflow.db` + `data.raw` 写入与查询。只跑 `cargo test -p rustpbx-sipflow --lib shard::`、`storage::` 与 `backend::local::`，不启服务、不发 UDP |
+| `reference/cheatsheet.html` | 边界、v3 包头、Local 存储与安全命令速查 |
 | `.nojekyll` | 空文件。日后开通 Pages 时按原样提供这些文件，不经 Jekyll 处理 |
 
 ## 不要提交到本仓
